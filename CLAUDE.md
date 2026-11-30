@@ -7,6 +7,10 @@ Ein Reels-Feed, in dem mit jedem gesehenen Reel eine **Brechungstiefe** (0 bis 1
 - **Ton wird gebrochen:** dumpfer, mit Hall, wandert im Raum, mit Zeitversatz. Der Ton des vorherigen Reels liegt über dem aktuellen.
 - **Bild bricht in die Realität:** Die Videos verblassen, das Kamerabild der Nutzerin (gespiegelt, in Graustufen) blendet ein, bis der Feed ein Spiegel ist.
 
+- **Selbstaufnahme:** Bei jedem Reel-Wechsel nimmt die Kamera per `MediaRecorder` einen kurzen Clip auf. Nach 2 Minuten ersetzen diese Clips die Reels (gespiegelt, Graustufen): Der Feed zeigt einen selbst beim Scrollen.
+
+- **Kommentare brechen:** Die Kommentarspalte öffnet sich von selbst nach ca. 9 s ohne Scrollen. Bei tiefe 0 belanglose Kommentare, mit steigender tiefe Fragen an die Person, bei tiefe 1 „Noch keine Kommentare.“ und darunter das Spiegelbild.
+
 Alle Effekte hängen an der Brechungstiefe: Bei 0 ist der Feed normal, bei 1 ist er ganz Spiegel.
 
 ## Constraints (verbindlich)

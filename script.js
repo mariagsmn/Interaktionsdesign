@@ -130,16 +130,21 @@ if (JSON.stringify(shuffledFiles) === previousOrder && shuffledFiles.length > 1)
 try {
 	localStorage.setItem('reels-order', JSON.stringify(shuffledFiles));
 } catch {}
-// Kommentarzahl pro Reel: zufällig, viele kleine und wenige große Zahlen (3 bis ca. 12.000), keine doppelt.
-const vergebeneKommentare = new Set();
-function zufallsKommentare() {
-	let anzahl;
-	do {
-		anzahl = Math.round(Math.exp(Math.log(3) + Math.random() * (Math.log(12000) - Math.log(3))));
-	} while (vergebeneKommentare.has(anzahl));
-	vergebeneKommentare.add(anzahl);
-	if (anzahl < 10000) return anzahl.toLocaleString('de-DE');
-	return `${(anzahl / 1000).toFixed(1).replace('.', ',')} Tsd.`;
+// Statt Likes und Kommentaren zählen die Zahlen dich:
+// Herz = deine Zeit im Feed, Kommentar = deine gesehenen Reels.
+let startZeit = null;
+function formatZeit(sekunden) {
+	if (sekunden < 60) return `${sekunden} Sek.`;
+	const minuten = Math.floor(sekunden / 60);
+	return `${minuten}:${String(sekunden % 60).padStart(2, '0')} Min.`;
+}
+function aktualisiereZaehler() {
+	const zeit = formatZeit(startZeit === null ? 0 : Math.floor((Date.now() - startZeit) / 1000));
+	const anzahl = playedVideos.size.toLocaleString('de-DE');
+	for (const reel of reels) {
+		reel.querySelector('.like span').textContent = zeit;
+		reel.querySelector('[aria-label="Kommentieren"] span').textContent = anzahl;
+	}
 }
 
 feed.replaceChildren(...shuffledFiles.map((file, index) => {
@@ -148,14 +153,19 @@ feed.replaceChildren(...shuffledFiles.map((file, index) => {
 	video.src = `Videos/${file}`;
 	video.preload = index === 0 ? 'auto' : 'metadata';
 	reel.setAttribute('aria-label', `Reel ${index + 1}`);
-	reel.querySelector('[aria-label="Kommentieren"] span').textContent = zufallsKommentare();
 	return reel;
 }));
 
 const reels = [...feed.querySelectorAll('.reel')];
 const videos = reels.map((reel) => reel.querySelector('video'));
+aktualisiereZaehler();
 
 function moveReel(direction) {
+	// Ist die Kommentarspalte offen, schließt die erste Scroll-Bewegung nur sie.
+	if (kommentareOffen) {
+		schliesseKommentare();
+		return;
+	}
 	if (wheelLocked) return;
 	const currentIndex = Math.round(feed.scrollTop / feed.clientHeight);
 	const nextIndex = Math.max(0, Math.min(reels.length - 1, currentIndex + direction));
@@ -243,6 +253,12 @@ function istBlass(video) {
 
 function updateVideoOpacity() {
 	videos.forEach((video) => {
+		if (clipVideos.has(video)) {
+			// Eigene Clips: voll sichtbar, Graustufen, gespiegelt (per CSS).
+			video.style.opacity = '1';
+			video.style.filter = 'grayscale(1)';
+			return;
+		}
 		video.style.opacity = String(reelOpacity(video));
 		video.style.filter = istBlass(video) ? 'grayscale(1)' : 'none';
 	});
@@ -252,9 +268,6 @@ function updateVideoOpacity() {
 function updateKamera() {
 	kameraVideo.style.opacity = String(tiefe);
 	kameraVideo.style.filter = `grayscale(1) blur(${(1 - tiefe) * KAMERA_BLUR_MAX}px)`;
-	if (tiefe >= 1) {
-		reels.forEach((reel) => { reel.querySelector('.creator').textContent = 'du'; });
-	}
 }
 
 function setTiefe(wert) {
@@ -267,7 +280,202 @@ function setTiefe(wert) {
 function zaehleGesehen(video) {
 	if (playedVideos.has(video)) return;
 	playedVideos.add(video);
+	aktualisiereZaehler();
 	setTiefe((playedVideos.size - REELS_OHNE_BRECHUNG) / (REELS_BIS_SPIEGEL - REELS_OHNE_BRECHUNG));
+}
+
+// Selbstaufnahme: Bei jedem Reel-Wechsel nimmt die Kamera einen kurzen Clip auf.
+// Nach FEED_ENDE_NACH ersetzen diese Clips die Reels: Der Feed zeigt dich selbst beim Scrollen.
+const CLIP_DAUER = 3000; // ms pro Clip
+const CLIPS_MAX = 40; // mehr wird nicht aufgenommen (Speicher)
+const FEED_ENDE_NACH = 2 * 60 * 1000; // ms ab Start
+const eigeneClips = []; // Blob-URLs in Aufnahme-Reihenfolge
+const clipVideos = new Set(); // Reels, die schon ein eigener Clip sind
+let nimmtAuf = false;
+let feedIstSpiegel = false;
+
+function clipFormat() {
+	if (!window.MediaRecorder) return null;
+	// VP8 zuerst: braucht beim Aufnehmen deutlich weniger Rechenleistung als VP9, damit der Ton nicht stockt.
+	return ['video/webm;codecs=vp8', 'video/webm', 'video/mp4']
+		.find((format) => MediaRecorder.isTypeSupported(format)) ?? '';
+}
+
+function nehmeClipAuf() {
+	const stream = kameraVideo.srcObject;
+	const format = clipFormat();
+	if (nimmtAuf || feedIstSpiegel || !stream || format === null || eigeneClips.length >= CLIPS_MAX) return;
+	let recorder;
+	try {
+		recorder = new MediaRecorder(stream, { ...(format && { mimeType: format }), videoBitsPerSecond: 1500000 });
+	} catch (error) {
+		console.info('Clip konnte nicht aufgenommen werden.', error);
+		return;
+	}
+	const teile = [];
+	nimmtAuf = true;
+	recorder.addEventListener('dataavailable', (event) => {
+		if (event.data.size) teile.push(event.data);
+	});
+	recorder.addEventListener('stop', () => {
+		nimmtAuf = false;
+		if (teile.length) eigeneClips.push(URL.createObjectURL(new Blob(teile, { type: recorder.mimeType })));
+	});
+	recorder.start();
+	window.setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, CLIP_DAUER);
+}
+
+// Tauscht alle Reels gegen eigene Clips, außer dem, das gerade läuft oder als Nachhall klingt.
+// Wird nach dem Wechsel bei jedem Reel erneut aufgerufen, bis alle getauscht sind.
+function wandleFeedUm() {
+	if (!feedIstSpiegel || !eigeneClips.length) return;
+	videos.forEach((video, index) => {
+		if (clipVideos.has(video) || video === aktivesVideo || video === nachhallVideo) return;
+		clipVideos.add(video);
+		video.closest('.reel').classList.add('eigener-clip');
+		video.src = eigeneClips[index % eigeneClips.length];
+		video.preload = 'auto';
+	});
+	updateVideoOpacity();
+}
+
+// Musik für den Spiegel-Feed: startet beim ersten eigenen Clip, blendet weich ein und läuft dann in Schleife.
+// Läuft über masterGain, damit der Ton-Knopf sie mit ausschaltet.
+const MUSIK_EINBLENDEN = 2; // Sekunden (Zeitkonstante ca. ein Drittel davon)
+const musik = new Audio('music.wav');
+musik.loop = true;
+musik.preload = 'auto';
+let musikGain = null;
+
+function starteMusik() {
+	if (musikGain || !audioCtx) return;
+	musikGain = audioCtx.createGain();
+	musikGain.gain.value = 0;
+	audioCtx.createMediaElementSource(musik).connect(musikGain).connect(masterGain);
+	musik.play().then(() => {
+		musikGain.gain.setTargetAtTime(1, audioCtx.currentTime, MUSIK_EINBLENDEN / 3);
+	}).catch((error) => console.error('Musik konnte nicht abgespielt werden.', error));
+}
+
+// Kommentarspalte: öffnet sich von selbst, wenn eine Weile nicht gescrollt wird.
+// Inhalt bricht mit der Tiefe: erst belanglos, dann Fragen an die Person, bei tiefe 1 leer + Spiegelbild.
+const kommentarSpalte = document.querySelector('#kommentare');
+const kommentarListe = document.querySelector('#kommentarListe');
+const kommentareLeer = document.querySelector('#kommentareLeer');
+const kommentarSpiegel = document.querySelector('#kommentarSpiegel');
+const RUHE_BIS_KOMMENTARE = 9000; // ms ohne Scrollen, dann öffnet sich die Spalte
+const KOMMENTARE_MAX = 8; // bei tiefe 0; wird mit der Tiefe weniger, bei 1 keiner
+let kommentareOffen = false;
+let ruheTimer = null;
+
+const BELANGLOSE_KOMMENTARE = [
+	'😂😂', 'wer noch 2026 hier?', '🔥🔥🔥', 'nicht ich die das 5x geschaut hat', 'das ende 💀',
+	'markiert eure beste freundin', 'okay aber der sound', '😭😭😭', 'warum ist das so wahr',
+	'erster', 'ich kann nicht mehr 😂', 'kommt jemand von tiktok?', 'same', 'der algorithmus kennt mich',
+	'teil 2 pls', 'ich fühl mich angegriffen', '❤️', 'hahahahaha', 'zu real', 'wer ist auch um 3 uhr noch wach',
+];
+const NAMEN = [
+	'lena.mrx', 'jonas_k', 'mia.lou', 'tim.official', 'sophie__b', 'leonie.jpg', 'ben.wtf', 'emma_rs',
+	'nico.mp4', 'hannah.z', 'luca_99', 'paula.vibes', 'finn.x', 'clara_lu', 'noah.raw', 'marie.ok',
+];
+// Fragen an die Person. Funktionen werden beim Öffnen ausgewertet, damit Zeit und Anzahl stimmen.
+const FRAGEN = [
+	'Wie lange schaust du schon?',
+	'Weißt du noch, was das letzte Reel war?',
+	() => `Das war dein ${playedVideos.size}. Reel. An wie viele erinnerst du dich?`,
+	() => `Seit ${formatZeit(Math.floor((Date.now() - startZeit) / 1000))} hier. Wofür?`,
+	'Wonach suchst du eigentlich?',
+	'Wann hast du zuletzt nach oben geschaut?',
+	'Merkst du, dass du lächelst?',
+	'Wem schaust du gerade zu?',
+	'Was wolltest du eigentlich machen, bevor du angefangen hast?',
+	'Hörst du noch hin?',
+	'Wie sitzt du gerade?',
+	'Wann hörst du auf?',
+];
+
+function mische(liste) {
+	const kopie = [...liste];
+	for (let i = kopie.length - 1; i > 0; i -= 1) {
+		const j = Math.floor(Math.random() * (i + 1));
+		[kopie[i], kopie[j]] = [kopie[j], kopie[i]];
+	}
+	return kopie;
+}
+
+function erzeugeKommentare() {
+	const anzahl = Math.round(KOMMENTARE_MAX * (1 - tiefe));
+	const belanglos = mische(BELANGLOSE_KOMMENTARE);
+	const fragen = mische(FRAGEN);
+	const namen = mische(NAMEN);
+	const elemente = [];
+	for (let i = 0; i < anzahl; i += 1) {
+		// Je tiefer, desto wahrscheinlicher ist ein Kommentar eine Frage an die Person.
+		const istFrage = Math.random() < tiefe && fragen.length;
+		const text = istFrage ? fragen.pop() : belanglos.pop();
+		const li = document.createElement('li');
+		li.className = istFrage ? 'kommentar frage' : 'kommentar';
+		li.style.animationDelay = `${150 + i * 120}ms`;
+		const avatar = document.createElement('span');
+		avatar.className = 'kommentar-avatar';
+		const inhalt = document.createElement('div');
+		const name = document.createElement('span');
+		name.className = 'kommentar-name';
+		name.textContent = istFrage ? '???' : namen[i % namen.length];
+		const satz = document.createElement('span');
+		satz.className = 'kommentar-text';
+		satz.textContent = typeof text === 'function' ? text() : text;
+		inhalt.append(name, satz);
+		li.append(avatar, inhalt);
+		elemente.push(li);
+	}
+	kommentarListe.replaceChildren(...elemente);
+	kommentareLeer.hidden = anzahl > 0;
+	kommentarSpalte.style.setProperty('--spiegel', String(tiefe * tiefe));
+}
+
+function oeffneKommentare() {
+	if (kommentareOffen || !gestartet) return;
+	kommentareOffen = true;
+	window.clearTimeout(ruheTimer);
+	erzeugeKommentare();
+	if (kameraVideo.srcObject && kommentarSpiegel.srcObject !== kameraVideo.srcObject) {
+		kommentarSpiegel.srcObject = kameraVideo.srcObject;
+		kommentarSpiegel.play().catch(() => {});
+	}
+	kommentarSpalte.classList.add('offen');
+	kommentarSpalte.setAttribute('aria-hidden', 'false');
+}
+
+function schliesseKommentare() {
+	if (!kommentareOffen) return;
+	kommentareOffen = false;
+	kommentarSpalte.classList.remove('offen');
+	kommentarSpalte.setAttribute('aria-hidden', 'true');
+	starteRuheTimer();
+}
+
+// Jede Scroll-Bewegung setzt den Timer zurück.
+function starteRuheTimer() {
+	window.clearTimeout(ruheTimer);
+	if (gestartet && !kommentareOffen) ruheTimer = window.setTimeout(oeffneKommentare, RUHE_BIS_KOMMENTARE);
+}
+
+kommentarSpalte.addEventListener('click', schliesseKommentare);
+kommentarSpalte.addEventListener('wheel', (event) => {
+	event.preventDefault();
+	if (Math.abs(event.deltaY) >= 8) schliesseKommentare();
+}, { passive: false });
+// Touch-Scrollen auf dem Handy läuft nicht über moveReel.
+feed.addEventListener('scroll', () => {
+	if (kommentareOffen) schliesseKommentare();
+	else starteRuheTimer();
+}, { passive: true });
+
+function beendeFeed() {
+	if (!eigeneClips.length) return; // ohne Kamera bleibt der Feed, wie er ist
+	feedIstSpiegel = true;
+	wandleFeedUm();
 }
 
 setSound(soundEnabled);
@@ -286,7 +494,19 @@ function erzeugeImpulsantwort(ctx, dauer = 3.5, abklingen = 3) {
 	return buffer;
 }
 
-// Kette pro Video: Quelle → Lowpass → Panner → Delay → Dry/Wet (Convolver) → Kanal-Gain → Master.
+// Ein gemeinsamer Hall für alle Reels. Ein Convolver pro Reel war zu viel Rechenlast:
+// Ab Brechungsbeginn hat der Ton in Chrome gestockt. Nebeneffekt: Ausgeblendete Reels klingen natürlich aus.
+let hallBus = null;
+function holeHall() {
+	if (!hallBus) {
+		hallBus = audioCtx.createConvolver();
+		hallBus.buffer = impulsantwort;
+		hallBus.connect(masterGain);
+	}
+	return hallBus;
+}
+
+// Kette pro Video: Quelle → Lowpass → Panner → Delay → Kanal-Gain → Dry (→ Master) / Wet (→ gemeinsamer Hall).
 // createMediaElementSource darf pro Video nur einmal aufgerufen werden, deshalb die Map.
 function holeKette(video) {
 	if (!audioCtx) return null;
@@ -302,16 +522,15 @@ function holeKette(video) {
 	panner.distanceModel = 'inverse';
 	panner.refDistance = 1;
 	const delay = audioCtx.createDelay(2);
-	const dry = audioCtx.createGain();
-	const hall = audioCtx.createConvolver();
-	hall.buffer = impulsantwort;
-	const wet = audioCtx.createGain();
 	const kanal = audioCtx.createGain();
+	const dry = audioCtx.createGain();
+	const wet = audioCtx.createGain();
 
-	quelle.connect(filter).connect(panner).connect(delay);
-	delay.connect(dry).connect(kanal);
-	delay.connect(hall).connect(wet).connect(kanal);
-	kanal.connect(masterGain);
+	// Kanal-Gain sitzt vor dem Dry/Wet-Split: Ausblenden und Nachhall-Pegel wirken auf beide Wege.
+	// Der Wet-Weg geht in den gemeinsamen Hall, statt dass jedes Reel einen eigenen Convolver bekommt.
+	quelle.connect(filter).connect(panner).connect(delay).connect(kanal);
+	kanal.connect(dry).connect(masterGain);
+	kanal.connect(wet).connect(holeHall());
 
 	kette = { filter, panner, delay, dry, wet, kanal };
 	ketten.set(video, kette);
@@ -376,6 +595,8 @@ function playReel(reel) {
 	const video = reel.querySelector('video');
 	zaehleGesehen(video);
 	holeKette(video);
+	nehmeClipAuf();
+	starteRuheTimer();
 
 	if (aktivesVideo && aktivesVideo !== video) {
 		const vorheriges = aktivesVideo;
@@ -400,6 +621,8 @@ function playReel(reel) {
 	videos.forEach((other) => {
 		if (other !== video && other !== nachhallVideo) leisePausieren(other);
 	});
+	wandleFeedUm();
+	if (clipVideos.has(video)) starteMusik();
 	stelleKetteEin(video, video.paused);
 	video.muted = !soundEnabled;
 	video.play().then(() => reel.classList.remove('paused')).catch((error) => {
@@ -498,6 +721,9 @@ navigator.mediaDevices?.addEventListener?.('devicechange', fuelleKameraWahl);
 startKnopf.addEventListener('click', () => {
 	if (gestartet) return;
 	gestartet = true;
+	startZeit = Date.now();
+	window.setInterval(aktualisiereZaehler, 1000);
+	window.setTimeout(beendeFeed, FEED_ENDE_NACH);
 	const AudioContextKlasse = window.AudioContext || window.webkitAudioContext;
 	audioCtx = new AudioContextKlasse();
 	audioCtx.resume();
@@ -562,6 +788,7 @@ reels.forEach((reel) => {
 			reel.append(hearts);
 		}
 	});
+	reel.querySelector('[aria-label="Kommentieren"]').addEventListener('click', oeffneKommentare);
 	reel.querySelector('.follow').addEventListener('click', (event) => {
 		const button = event.currentTarget;
 		const following = button.textContent === 'Gefolgt';
